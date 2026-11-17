@@ -1,0 +1,20 @@
+entryPoints:
+  web:
+    address: ":8080"
+    http:
+      aliasHeadersStrategy: reject
+
+providers:
+  docker:
+    endpoint: "unix:///var/run/docker.sock"
+    exposedByDefault: false
+    network: microservice-net
+    watch: true
+  file:
+    filename: /etc/traefik/rules.yml
+    watch: true
+
+log:
+  level: INFO
+
+accessLog: {}

@@ -1,0 +1,573 @@
+services:
+  inventory-nginx:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: nginx
+      args:
+        SERVICE_NAME: inventory-service
+    depends_on:
+      - inventory-fpm
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.stock.rule=PathPrefix(`/api/v1/stock`)"
+      - "traefik.http.routers.stock.middlewares=cors@file,ratelimit@file"
+    ports:
+      - "8001:80"
+
+  inventory-fpm:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: inventory-service
+    command: ["php-fpm"]
+    environment: &inventory-env
+      APP_ENV: production
+      APP_DEBUG: "false"
+      DB_CONNECTION: sqlite
+      DB_DATABASE: /data/database.sqlite
+      CACHE_STORE: redis
+      REDIS_HOST: redis
+      QUEUE_CONNECTION: database
+      RABBITMQ_HOST: rabbitmq
+    depends_on:
+      - redis
+      - rabbitmq
+    networks:
+      default:
+        aliases:
+          - inventory-service_fpm
+    volumes:
+      - inventory-db:/data
+    healthcheck:
+      test: ["CMD", "php", "artisan", "about"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  price-fpm:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: price-service
+    command: ["php-fpm"]
+    environment: &price-env
+      APP_ENV: production
+      APP_DEBUG: "false"
+      DB_CONNECTION: sqlite
+      DB_DATABASE: /data/database.sqlite
+      QUEUE_CONNECTION: database
+    networks:
+      default:
+        aliases:
+          - price-service_fpm
+    volumes:
+      - price-db:/data
+    healthcheck:
+      test: ["CMD", "php", "artisan", "about"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  price-nginx:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: nginx
+      args:
+        SERVICE_NAME: price-service
+    depends_on:
+      - price-fpm
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.price.rule=PathPrefix(`/api/v1/price`)"
+      - "traefik.http.routers.price.middlewares=cors@file,ratelimit@file"
+    ports:
+      - "8003:80"
+
+  inventory-cli:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: inventory-service
+    command: ["supervisord", "-c", "/etc/supervisord.conf"]
+    environment:
+      <<: *inventory-env
+      RUN_MODE: cli
+      CONSUME_NAME: events:consume-stock
+      CONSUME_DLQ_COMMAND: events:consume-dlq
+    depends_on:
+      - redis
+      - rabbitmq
+      - inventory-fpm
+    volumes:
+      - inventory-db:/data
+
+  order-nginx:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: nginx
+      args:
+        SERVICE_NAME: order-service
+    depends_on:
+      - order-fpm
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.order.rule=PathPrefix(`/api/v1/order`)"
+      - "traefik.http.routers.order.middlewares=cors@file,ratelimit@file"
+    ports:
+      - "8002:80"
+
+  order-fpm:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: order-service
+    command: ["php-fpm"]
+    environment: &order-env
+      APP_ENV: production
+      APP_DEBUG: "false"
+      DB_CONNECTION: sqlite
+      DB_DATABASE: /data/database.sqlite
+      QUEUE_CONNECTION: database
+      RABBITMQ_HOST: rabbitmq
+    depends_on:
+      - redis
+      - rabbitmq
+    networks:
+      default:
+        aliases:
+          - order-service_fpm
+    volumes:
+      - order-db:/data
+    healthcheck:
+      test: ["CMD", "php", "artisan", "about"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  order-cli:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: order-service
+    command: ["supervisord", "-c", "/etc/supervisord.conf"]
+    environment:
+      <<: *order-env
+      RUN_MODE: cli
+      CONSUME_NAME: events:consume-saga
+      CONSUME_DLQ_COMMAND: events:consume-dlq
+    depends_on:
+      - redis
+      - rabbitmq
+      - order-fpm
+    volumes:
+      - order-db:/data
+
+  payment-nginx:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: nginx
+      args:
+        SERVICE_NAME: payment-service
+    depends_on:
+      - payment-fpm
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.payment.rule=PathPrefix(`/api/v1/payment`)"
+      - "traefik.http.routers.payment.middlewares=cors@file,ratelimit@file"
+    ports:
+      - "8004:80"
+
+  payment-fpm:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: payment-service
+    command: ["php-fpm"]
+    environment: &payment-env
+      APP_ENV: production
+      APP_DEBUG: "false"
+      DB_CONNECTION: sqlite
+      DB_DATABASE: /data/database.sqlite
+      QUEUE_CONNECTION: database
+      RABBITMQ_HOST: rabbitmq
+    depends_on:
+      - rabbitmq
+    networks:
+      default:
+        aliases:
+          - payment-service_fpm
+    volumes:
+      - payment-db:/data
+    healthcheck:
+      test: ["CMD", "php", "artisan", "about"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  payment-cli:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: payment-service
+    command: ["php", "artisan", "queue:listen", "--tries=1", "--timeout=0"]
+    environment:
+      <<: *payment-env
+    depends_on:
+      - rabbitmq
+      - payment-fpm
+    volumes:
+      - payment-db:/data
+
+  billing-nginx:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: nginx
+      args:
+        SERVICE_NAME: billing-service
+    depends_on:
+      - billing-fpm
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.billing-receipts.rule=PathPrefix(`/api/v1/receipts`)"
+      - "traefik.http.routers.billing-receipts.middlewares=cors@file,ratelimit@file"
+      - "traefik.http.routers.billing-orders.rule=PathPrefix(`/api/v1/orders/`)"
+      - "traefik.http.routers.billing-orders.middlewares=cors@file,ratelimit@file"
+      - "traefik.http.routers.billing-users.rule=PathPrefix(`/api/v1/users/`)"
+      - "traefik.http.routers.billing-users.middlewares=cors@file,ratelimit@file"
+
+  billing-fpm:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: billing-service
+    command: ["php-fpm"]
+    environment: &billing-env
+      APP_ENV: production
+      APP_DEBUG: "false"
+      DB_CONNECTION: sqlite
+      DB_DATABASE: /data/database.sqlite
+      QUEUE_CONNECTION: database
+      RABBITMQ_HOST: rabbitmq
+    depends_on:
+      - rabbitmq
+    networks:
+      default:
+        aliases:
+          - billing-service_fpm
+    volumes:
+      - billing-db:/data
+    healthcheck:
+      test: ["CMD", "php", "artisan", "about"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  billing-cli:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: billing-service
+    command: ["supervisord", "-c", "/etc/supervisord.conf"]
+    environment:
+      <<: *billing-env
+      RUN_MODE: cli
+      CONSUME_NAME: events:consume-billing
+      CONSUME_DLQ_COMMAND: events:consume-dlq
+    depends_on:
+      - rabbitmq
+      - billing-fpm
+    volumes:
+      - billing-db:/data
+
+  cart-nginx:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: nginx
+      args:
+        SERVICE_NAME: cart-service
+    depends_on:
+      - cart-fpm
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.cart.rule=PathPrefix(`/api/v1/cart`)"
+      - "traefik.http.routers.cart.middlewares=cors@file,ratelimit@file"
+
+  cart-fpm:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: cart-service
+    command: ["php-fpm"]
+    environment: &cart-env
+      APP_ENV: production
+      APP_DEBUG: "false"
+      CACHE_STORE: redis
+      REDIS_HOST: redis
+    depends_on:
+      - redis
+    networks:
+      default:
+        aliases:
+          - cart-service_fpm
+    healthcheck:
+      test: ["CMD", "php", "artisan", "about"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  catalogue-nginx:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: nginx
+      args:
+        SERVICE_NAME: catalogue-service
+    depends_on:
+      - catalogue-fpm
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.catalogue.rule=PathPrefix(`/api/v1/catalogue`)"
+      - "traefik.http.routers.catalogue.middlewares=cors@file,ratelimit@file"
+
+  catalogue-fpm:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: catalogue-service
+    command: ["php-fpm"]
+    environment: &catalogue-env
+      APP_ENV: production
+      APP_DEBUG: "false"
+      DB_CONNECTION: sqlite
+      DB_DATABASE: /data/database.sqlite
+      CACHE_STORE: redis
+      REDIS_HOST: redis
+      QUEUE_CONNECTION: database
+      RABBITMQ_HOST: rabbitmq
+    depends_on:
+      - redis
+      - rabbitmq
+    networks:
+      default:
+        aliases:
+          - catalogue-service_fpm
+    volumes:
+      - catalogue-db:/data
+    healthcheck:
+      test: ["CMD", "php", "artisan", "about"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  catalogue-cli:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: catalogue-service
+    command: ["supervisord", "-c", "/etc/supervisord-producer.conf"]
+    environment:
+      <<: *catalogue-env
+      SUPERVISORD_CONF: /etc/supervisord-producer.conf
+      RUN_MODE: cli
+    depends_on:
+      redis:
+        condition: service_started
+      rabbitmq:
+        condition: service_started
+      catalogue-fpm:
+        condition: service_healthy
+    volumes:
+      - catalogue-db:/data
+
+  auth-nginx:
+    build:
+      context: ..
+      dockerfile: services/auth-service/docker/Dockerfile
+      target: nginx
+      args:
+        SERVICE_NAME: auth-service
+    depends_on:
+      - auth-fpm
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.auth.rule=PathPrefix(`/api/v1/auth`)"
+      - "traefik.http.routers.auth.middlewares=cors@file,ratelimit@file"
+
+  auth-fpm:
+    build:
+      context: ..
+      dockerfile: services/auth-service/docker/Dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: auth-service
+    command: ["php-fpm"]
+    env_file:
+      - ../services/auth-service/docker/.env
+    environment:
+      APP_ENV: prod
+      APP_DEBUG: "0"
+      DATABASE_URL: "sqlite:////var/www/html/var/data/prod.db"
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      - redis
+    networks:
+      default:
+        aliases:
+          - auth-service_fpm
+    volumes:
+      - auth-db:/var/www/html/var/data
+    healthcheck:
+      test: ["CMD-SHELL", "su -s /bin/sh www-data -c 'php bin/console about'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  ws-gateway-nginx:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: nginx
+      args:
+        SERVICE_NAME: ws-gateway
+    depends_on:
+      - ws-gateway-fpm
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.ws-auth.rule=Path(`/broadcasting/auth`)"
+      - "traefik.http.routers.ws-auth.middlewares=cors@file,ratelimit@file"
+
+  ws-gateway-fpm:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: ws-gateway
+    command: ["php-fpm"]
+    environment: &ws-gateway-env
+      APP_ENV: production
+      APP_DEBUG: "false"
+      BROADCAST_CONNECTION: reverb
+      REVERB_APP_ID: 1
+      REVERB_APP_KEY: 1
+      REVERB_APP_SECRET: 2F22449A3CA70CC77719E6B783187C46
+      REVERB_HOST: ws-gateway-reverb
+      REVERB_PORT: "8080"
+      REVERB_SCHEME: http
+      QUEUE_CONNECTION: sync
+      CACHE_STORE: array
+      SESSION_DRIVER: array
+      JWT_SECRET: db8f4e2313000278306688db42e6a040586c0d93e16c29b89ed38f428c3004cb
+    networks:
+      default:
+        aliases:
+          - ws-gateway_fpm
+    healthcheck:
+      test: ["CMD", "php", "artisan", "about"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  ws-gateway-reverb:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: ws-gateway
+    command: ["php", "artisan", "reverb:start", "--host=0.0.0.0", "--port=8080"]
+    environment:
+      <<: *ws-gateway-env
+    restart: unless-stopped
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.ws-app.rule=PathPrefix(`/app/`)"
+      - "traefik.http.services.ws-app.loadbalancer.server.port=8080"
+
+  ws-gateway-cli:
+    build:
+      context: ..
+      dockerfile: docker/dockerfile
+      target: runtime
+      args:
+        SERVICE_NAME: ws-gateway
+    command: ["supervisord", "-c", "/etc/supervisord-relay.conf"]
+    environment:
+      <<: *ws-gateway-env
+      SUPERVISORD_CONF: /etc/supervisord-relay.conf
+      RUN_MODE: cli
+    depends_on:
+      rabbitmq:
+        condition: service_started
+      ws-gateway-fpm:
+        condition: service_healthy
+
+  mock-bank:
+    build:
+      context: ../services/mock-bank
+      dockerfile: docker/mock-bank.dockerfile
+    ports:
+      - "8005:8080"
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+
+  gateway:
+    image: traefik:v3
+    ports:
+      - "8080:8080"
+    volumes:
+      - ../infra/traefik/traefik.yml:/etc/traefik/traefik.yml
+      - ../infra/traefik/rules.yml:/etc/traefik/rules.yml
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+volumes:
+  inventory-db:
+  order-db:
+  price-db:
+  payment-db:
+  auth-db:
+  billing-db:
+  catalogue-db:
+
+networks:
+  default:
+    name: microservice-net

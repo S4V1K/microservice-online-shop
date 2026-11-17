@@ -1,0 +1,14 @@
+http:
+  middlewares:
+    cors:
+      headers:
+        accessControlAllowOriginList: ["*"]
+        accessControlAllowMethods:
+          ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+        accessControlAllowHeaders:
+          ["Content-Type", "Authorization", "X-Request-ID"]
+        accessControlMaxAge: 86400
+    ratelimit:
+      rateLimit:
+        average: 20
+        burst: 30
