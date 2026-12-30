@@ -167,7 +167,7 @@ final class AuthControllerTest extends ApiTestCase
      |  POST /api/v1/auth/login
      | ------------------------------------------------------------------ */
 
-    public function testLoginReturnsBothTokens(): void
+    public function testLoginReturnsAccessTokenAndSetsRefreshCookie(): void
     {
         $this->register();
 
@@ -180,9 +180,11 @@ final class AuthControllerTest extends ApiTestCase
 
         $body = $this->json();
         self::assertSame(
-            ['access_token', 'refresh_token', 'token_type', 'expires_in', 'user'],
-            array_keys($body)
+            ['access_token', 'token_type', 'expires_in', 'user'],
+            array_keys($body),
+            'refresh_token не должен возвращаться в теле — только httpOnly-cookie'
         );
+        self::assertArrayNotHasKey('refresh_token', $body);
         self::assertSame('Bearer', $body['token_type']);
         self::assertSame(3600, $body['expires_in']);
         self::assertSame(self::EMAIL, $body['user']['email']);
@@ -190,10 +192,22 @@ final class AuthControllerTest extends ApiTestCase
         // access — подписанный JWT из трёх сегментов
         self::assertCount(3, explode('.', $body['access_token']), 'access_token не похож на JWT');
 
+        $cookie = $this->responseRefreshCookie();
+        self::assertNotNull($cookie, 'login не выставил refresh-cookie');
+        $refreshToken = (string) $cookie->getValue();
+
         // refresh — непрозрачная пара {userId}.{random}: два сегмента, без точки в хвосте
-        self::assertCount(2, explode('.', $body['refresh_token']), 'refresh_token не похож на {id}.{random}');
-        self::assertMatchesRegularExpression('/^\d+\.[A-Za-z0-9_-]{43}$/', $body['refresh_token']);
-        self::assertNotSame($body['access_token'], $body['refresh_token']);
+        self::assertCount(2, explode('.', $refreshToken), 'refresh_token не похож на {id}.{random}');
+        self::assertMatchesRegularExpression('/^\d+\.[A-Za-z0-9_-]{43}$/', $refreshToken);
+        self::assertStringStartsWith((string) $body['user']['id'].'.', $refreshToken);
+        self::assertNotSame($body['access_token'], $refreshToken);
+        $this->assertIssuedRefreshCookie($cookie, $refreshToken);
+
+        self::assertSame(
+            $refreshToken,
+            $this->client->getCookieJar()->get(self::REFRESH_COOKIE, self::REFRESH_COOKIE_PATH, 'localhost')?->getValue(),
+            'refresh-cookie не попала в cookie-jar браузера'
+        );
 
         $headers = $this->client->getResponse()->headers;
         self::assertStringContainsString('no-store', $headers->get('Cache-Control'));

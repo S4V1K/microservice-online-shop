@@ -2,21 +2,24 @@
 
 namespace App\Service;
 
-use Psr\Cache\CacheItemPoolInterface;
-use Symfony\Component\DependencyInjection\Attribute\Autowire;
-use App\Exception\InvalidTokenException;
 use App\DTO\RefreshedSession;
 use App\Entity\User;
+use App\Exception\InvalidTokenException;
+use Psr\Cache\CacheItemPoolInterface;
+use Symfony\Component\DependencyInjection\Attribute\Autowire;
 
 class SessionService
 {
-    private const int REFRESH_TTL = 2592000;
-
     public function __construct(
         #[Autowire(service: 'cache.auth_refresh')]
         private readonly CacheItemPoolInterface $cache,
 
         private readonly AuthService $auth,
+        #[Autowire('%app.cookie.ttl%')]
+        private int $refreshTtl,
+
+        #[Autowire('%app.cookie.grace_ttl%')]
+        private int $graceTtl,
     ) {}
 
     public function start(User $user): string
@@ -32,23 +35,23 @@ class SessionService
         $item = $this->cache->getItem($this->key($userId));
         $list = $item->isHit() ? $item->get() : [];
 
-        if (isset($list[$hash])) {
+        if (isset($list[$hash]) || $this->inGrace($userId, $hash)) {
             try {
                 $user = $this->auth->userById($userId);
             } catch (InvalidTokenException) {
-                $this->cache->deleteItem($this->key($userId));
-                throw new InvalidTokenException();
+                $this->kill($userId);
+                throw new InvalidTokenException;
             }
 
             return new RefreshedSession($user, $this->rotate($userId, $token));
         }
 
         if ($this->isBuryed($userId, $hash)) {
-            $this->cache->deleteItem($this->key($userId));
-            throw new InvalidTokenException();
+            $this->kill($userId);
+            throw new InvalidTokenException;
         }
 
-        throw new InvalidTokenException();
+        throw new InvalidTokenException;
     }
 
     public function logout(string $token): void
@@ -63,21 +66,25 @@ class SessionService
         $live = $this->cache->getItem($this->key($userId));
 
         if ($live->isHit() && isset($live->get()[$hash])) {
-            $this->cache->deleteItem($this->key($userId));
-            $this->cache->deleteItem($this->keyDead($userId));
+            $this->kill($userId);
+
+            return;
+        }
+
+        if ($this->inGrace($userId, $hash)) {
+            $this->kill($userId);
 
             return;
         }
 
         if ($this->isBuryed($userId, $hash)) {
-            $this->cache->deleteItem($this->key($userId));
-            $this->cache->deleteItem($this->keyDead($userId));
+            $this->kill($userId);
         }
     }
 
     private function rotate(int $userId, ?string $revokeHash = null): string
     {
-        if (null !== $revokeHash) {
+        if ($revokeHash !== null) {
             $this->bury($userId, $this->hash($revokeHash));
         }
 
@@ -85,7 +92,7 @@ class SessionService
         $item = $this->cache->getItem($key);
         $list = $item->isHit() ? $item->get() : [];
 
-        if (null !== $revokeHash) {
+        if ($revokeHash !== null) {
             unset($list[$this->hash($revokeHash)]);
         }
 
@@ -93,35 +100,48 @@ class SessionService
         $list[$this->hash($token)] = time();
 
         $item->set($list);
-        $item->expiresAfter(self::REFRESH_TTL);
+        $item->expiresAfter($this->refreshTtl);
         $this->cache->save($item);
 
         return $token;
     }
 
-    private function bury(int $userId, string $hash)
+    private function bury(int $userId, string $hash): void
     {
-        $item = $this->cache->getItem($this->keyDead($userId));
-        $list = $item->isHit() ? $item->get() : [];
+        $now = time();
 
-        $cutoff = time() - self::REFRESH_TTL;
-        $list = array_filter($list, static fn(int $ts): bool => $ts > $cutoff);
+        $deadKey = $this->cache->getItem($this->keyDead($userId));
+        $graceKey = $this->cache->getItem($this->keyGrace($userId));
 
-        $list[$hash] = time();
+        $deadList = $deadKey->isHit() ? $deadKey->get() : [];
+        $graceList = $graceKey->isHit() ? $graceKey->get() : [];
 
-        $item->set($list);
-        $item->expiresAfter(self::REFRESH_TTL);
-        $this->cache->save($item);
+        $cutoff = $now - $this->refreshTtl;
+        $graceCutoff = $now - $this->graceTtl;
+
+        $deadList = array_filter($deadList, static fn (int $ts): bool => $ts > $cutoff);
+        $graceList = array_filter($graceList, static fn (int $ts): bool => $ts > $graceCutoff);
+
+        $deadList[$hash] = $now;
+        $graceList[$hash] = $now;
+
+        $deadKey->set($deadList);
+        $graceKey->set($graceList);
+        $deadKey->expiresAfter($this->refreshTtl);
+        $graceKey->expiresAfter($this->graceTtl);
+
+        $this->cache->save($deadKey);
+        $this->cache->save($graceKey);
     }
 
     private function key(int $userId): string
     {
-        return 'refresh.user.' . $userId;
+        return 'refresh.user.'.$userId;
     }
 
     private function keyDead(int $userId): string
     {
-        return 'refresh.dead.user.' . $userId;
+        return 'refresh.dead.user.'.$userId;
     }
 
     private function isBuryed(int $userId, string $hash): bool
@@ -134,8 +154,8 @@ class SessionService
     private function parseUserId(string $token): int
     {
         $parts = explode('.', $token);
-        if (2 !== \count($parts) || '' === $parts[1] || !ctype_digit($parts[0])) {
-            throw new InvalidTokenException();
+        if (\count($parts) !== 2 || $parts[1] === '' || ! ctype_digit($parts[0])) {
+            throw new InvalidTokenException;
         }
 
         return (int) $parts[0];
@@ -143,11 +163,45 @@ class SessionService
 
     private function issue(int $userId): string
     {
-        return $userId . '.' . rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
+        return $userId.'.'.rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
     }
 
     private function hash(string $token): string
     {
         return hash('sha256', $token);
+    }
+
+    private function keyGrace(int $userId): string
+    {
+        return 'refresh.grace.user.'.$userId;
+    }
+
+    private function kill(int $userId): void
+    {
+        $this->cache->deleteItems([
+            $this->key($userId),
+            $this->keyDead($userId),
+            $this->keyGrace($userId),
+        ]);
+    }
+
+    private function inGrace(int $userId, string $hash): bool
+    {
+        $item = $this->cache->getItem($this->keyGrace($userId));
+        if (! $item->isHit()) {
+            return false;
+        }
+
+        $list = $item->get();
+
+        if (! isset($list[$hash])) {
+            return false;
+        }
+
+        if (! ($list[$hash] > time() - $this->graceTtl)) {
+            return false;
+        }
+
+        return true;
     }
 }

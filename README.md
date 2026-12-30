@@ -841,7 +841,7 @@ make restart SVC=order-service-cli   # перезапустить консьюм
 
 **Вертикальный срез (MVP):**
 
-1. `auth-service` (JWT) + Redis (rate-limit) — ✅ (Symfony 8.1: регистрация/логин/me, opaque refresh с ротацией в Redis, rate-limit, session-kill; за gateway `/api/v1/auth`, 67 тестов в контейнере)
+1. `auth-service` (JWT) + Redis (rate-limit) — ✅ (Symfony 8.1: регистрация/логин/me, opaque refresh с ротацией в Redis, refresh только в httpOnly-cookie, grace-окно 60 с, rate-limit, session-kill; за gateway `/api/v1/auth`, 67 тестов в контейнере)
 2. `catalogue-service` + `inventory-service` с outbox — ✅ каталог: CRUD товаров/категорий, фильтры, outbox + `outbox:relay`, `whereNumber`/`whenLoaded`, Docker/gateway-обвязка, 41 тест (127 assertions) зелёный в контейнере; inventory ✅ (без outbox)
 3. `order-service` — сага «резерв → оплата → доставка» с компенсациями — ✅
 4. `cart-service` на Redis — ✅ (за gateway `/api/v1/cart`, тесты в контейнерах)
@@ -849,6 +849,6 @@ make restart SVC=order-service-cli   # перезапустить консьюм
 6. `mock-bank` + `payment-service` — оплата через фейковый банк — ⚠️ оплата есть, возвраты (`payment.refunded`) отложены
 7. `billing-service` — чеки по оплаченным заказам — ✅
 8. `ws-gateway` на Laravel Reverb + relay — ✅ сервис работает: 4 контейнера (`-nginx`/`-fpm`/`-reverb`/`-cli`), guard на локальной проверке JWT, приватные каналы, relay `q.ws-relay` (5 order-ключей + `receipt.created`), DLQ. Проверено вживую: `/broadcasting/auth` (403 без токена/на чужой канал, 200 + подпись на свой) и полный WS-смоук — подписка с подписью, публикация `order.paid`/`receipt.created` в RabbitMQ, доставка в сокет. Тесты: 41 passed / 77 assertions.
-9. React: каталог → корзина → оформление → статус → чек (REST + WS) — ⬜ не начат. Перед ним два обязательных шага из бэклога: (а) идентичность — `user_id` только из JWT-токена в order/cart/billing/payment, чужой ресурс → 404; (б) refresh в httpOnly-cookie (`Path=/api/v1/auth`, `SameSite=Lax`), access — в памяти SPA, grace-окно 60 с на сервере, CORS с credentials и явным origin. Детали — в `AGENTS.md`, блок «Где живёт токен в браузере».
+9. React: каталог → корзина → оформление → статус → чек (REST + WS) — ⬜ не начат. Перед ним два обязательных шага из бэклога: (а) идентичность — `user_id` только из JWT-токена в order/cart/billing/payment, чужой ресурс → 404; (б) refresh в httpOnly-cookie (`Path=/api/v1/auth`, `SameSite=Lax`), access — в памяти SPA, grace-окно 60 с на сервере — ✅ сделано в auth-service; осталось CORS с credentials и явным origin. Детали — в `AGENTS.md`, блок «Где живёт токен в браузере».
 
 **Второй итерацией:** pricing/купоны, отзывы, аналитика, рекомендации, админка в реальном времени.

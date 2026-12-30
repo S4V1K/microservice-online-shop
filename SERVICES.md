@@ -14,7 +14,7 @@
 | **billing-service** | чеки по оплаченным заказам | ✅ REST + PDF, идемпотентность |
 | **price-service** | цены | ✅ базовые цены |
 | **mock-bank** | фейковый банк (Python/FastAPI) | ✅ :8005; не трогаем без явной задачи |
-| **auth-service** | пользователи, сессии, JWT | ✅ регистрация/логин/me, refresh-ротация в Redis (sha256-at-rest), rate-limit; Symfony 8.1, 67 тестов |
+| **auth-service** | пользователи, сессии, JWT | ✅ регистрация/логин/me, refresh-ротация в Redis (sha256-at-rest), refresh только в httpOnly-cookie, grace-окно 60 с, rate-limit; Symfony 8.1, 67 тестов |
 | **ws-gateway** | WebSocket-соединения, live-события | ✅ Laravel Reverb, приватные каналы `user.{id}.orders`/`receipts`, relay `q.ws-relay`; WS-смоук пройден; 41 тест (77 assertions) зелёный |
 
 ## Запланировано (из целевой архитектуры, ещё не реализовано)
@@ -31,7 +31,7 @@
 Отдельного сервиса не будет — SPA (React) + Traefik. Перед стартом два предусловия:
 
 - **идентичность** — `user_id` берётся только из JWT в каждом Laravel-сервисе (middleware + `Company\Jwt\TokenParser`), клиентский `user_id` игнорируется, чужой ресурс → 404;
-- **refresh в httpOnly-cookie** — access-токен живёт только в памяти SPA, refresh уезжает в cookie `Path=/api/v1/auth; HttpOnly; SameSite=Lax` (без `Domain`, `Secure` в prod), из тела ответа `login`/`refresh` убирается, на сервере — grace-окно 60 с на погашенный refresh, в Traefik — CORS с `allowCredentials` и явным origin SPA (dev `http://localhost:5173`, prod `https://app.<domain>`).
+- **refresh в httpOnly-cookie** — access-токен живёт только в памяти SPA, refresh уезжает в cookie `Path=/api/v1/auth; HttpOnly; SameSite=Lax` (без `Domain`, `Secure` в prod), из тела ответа `login`/`refresh` убирается, на сервере — grace-окно 60 с на погашенный refresh — ✅ сделано в auth-service; в Traefik остался CORS с `allowCredentials` и явным origin SPA (dev `http://localhost:5173`, prod `https://app.<domain>`).
 
 ## Инфраструктура
 

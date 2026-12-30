@@ -2,7 +2,8 @@ http:
   middlewares:
     cors:
       headers:
-        accessControlAllowOriginList: ["*"]
+        accessControlAllowCredentials: true
+        addVaryHeader: true
         accessControlAllowMethods:
           ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
         accessControlAllowHeaders:

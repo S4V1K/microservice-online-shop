@@ -84,9 +84,7 @@ final class RateLimiterTest extends ApiTestCase
         $this->client->request('GET', self::URI_ME, server: $this->bearer($login['access_token']));
         self::assertResponseStatusCodeSame(200, 'лимит login не должен действовать на /me');
 
-        $this->client->jsonRequest('POST', self::URI_REFRESH, [
-            'refresh_token' => $login['refresh_token'],
-        ]);
+        $this->client->request('POST', self::URI_REFRESH);
         self::assertResponseStatusCodeSame(200, 'лимит login не должен действовать на /refresh');
     }
 }

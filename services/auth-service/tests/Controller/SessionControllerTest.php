@@ -7,41 +7,48 @@ use App\Tests\ApiTestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
- * Сессия — это один ключ refresh.user.{id} в Redis, внутри которого лежит
- * список sha256-хешей активных refresh-токенов. Ротация убирает старый хеш
- * и добавляет новый в тот же список; повторная выдача старого токена (replay)
- * читается как «его уже украли» — удаляется весь ключ, то есть гибнут все
- * сессии пользователя.
+ * Сессия — это три ключа в Redis: refresh.user.{id} (живые хеши),
+ * refresh.dead.user.{id} (кладбище) и refresh.grace.user.{id} (окно амнистии
+ * 60 секунд). Refresh-токен передаётся только в httpOnly-cookie.
+ *
+ * Ротация убирает старый хеш из живого списка и пишет его сразу в кладбище
+ * и в grace. Повтор старого токена в пределах grace-окна амнистируется
+ * (снова ротируется), после окна — replay, удаляющий все сессии пользователя.
  */
 final class SessionControllerTest extends ApiTestCase
 {
-    private const REFRESH_TTL = 2592000; // 30 дней
-
     /* ---------------------------------------------------------------------
      |  POST /api/v1/auth/refresh
      | ------------------------------------------------------------------ */
 
-    public function testRefreshReturnsNewTokenPair(): void
+    public function testRefreshReturnsAccessTokenAndRotatesCookie(): void
     {
         $this->register();
         $login = $this->loginRequest();
+        $oldToken = $login['refresh_token'];
 
-        $this->client->jsonRequest('POST', self::URI_REFRESH, [
-            'refresh_token' => $login['refresh_token'],
-        ]);
+        $this->client->request('POST', self::URI_REFRESH);
 
         self::assertResponseStatusCodeSame(200);
 
         $body = $this->json();
         self::assertSame(
-            ['access_token', 'refresh_token', 'token_type', 'expires_in', 'user'],
-            array_keys($body)
+            ['access_token', 'token_type', 'expires_in', 'user'],
+            array_keys($body),
+            'refresh_token не должен возвращаться в теле — только httpOnly-cookie'
         );
+        self::assertArrayNotHasKey('refresh_token', $body);
         self::assertSame('Bearer', $body['token_type']);
         self::assertSame(3600, $body['expires_in']);
         self::assertSame($login['user']['id'], $body['user']['id']);
-        self::assertNotSame($login['refresh_token'], $body['refresh_token'], 'refresh не ротировался');
-        self::assertMatchesRegularExpression('/^\d+\.[A-Za-z0-9_-]{43}$/', $body['refresh_token']);
+
+        $cookie = $this->responseRefreshCookie();
+        self::assertNotNull($cookie, 'refresh не выставил новую refresh-cookie');
+        $newToken = (string) $cookie->getValue();
+
+        self::assertNotSame($oldToken, $newToken, 'refresh не ротировался');
+        self::assertMatchesRegularExpression('/^\d+\.[A-Za-z0-9_-]{43}$/', $newToken);
+        $this->assertIssuedRefreshCookie($cookie, $newToken);
 
         $headers = $this->client->getResponse()->headers;
         self::assertStringContainsString('no-store', $headers->get('Cache-Control'));
@@ -53,9 +60,7 @@ final class SessionControllerTest extends ApiTestCase
         $this->register();
         $login = $this->loginRequest();
 
-        $this->client->jsonRequest('POST', self::URI_REFRESH, [
-            'refresh_token' => $login['refresh_token'],
-        ]);
+        $this->client->request('POST', self::URI_REFRESH);
         self::assertResponseStatusCodeSame(200);
         $refreshed = $this->json();
 
@@ -69,21 +74,52 @@ final class SessionControllerTest extends ApiTestCase
     {
         $this->register();
         $login = $this->loginRequest();
+        $oldToken = $login['refresh_token'];
 
-        $this->client->jsonRequest('POST', self::URI_REFRESH, [
-            'refresh_token' => $login['refresh_token'],
-        ]);
+        $this->client->request('POST', self::URI_REFRESH);
         self::assertResponseStatusCodeSame(200);
-        $refreshed = $this->json();
 
-        $item = $this->refreshPool()->getItem('refresh.user.' . $login['user']['id']);
+        $cookie = $this->responseRefreshCookie();
+        self::assertNotNull($cookie);
+        $newToken = (string) $cookie->getValue();
+
+        $item = $this->refreshPool()->getItem('refresh.user.'.$login['user']['id']);
         self::assertTrue($item->isHit());
         self::assertSame(
-            [hash('sha256', $refreshed['refresh_token'])],
+            [hash('sha256', $newToken)],
             array_keys($item->get()),
             'старый хеш должен уйти, новый прийти, счётчик — остаться одним ключом'
         );
-        self::assertStringNotContainsString($refreshed['refresh_token'], serialize($item->get()));
+        self::assertArrayNotHasKey(hash('sha256', $oldToken), $item->get());
+        self::assertStringNotContainsString($newToken, serialize($item->get()));
+    }
+
+    public function testRefreshWritesRotatedTokenToGraceAndDead(): void
+    {
+        $this->register();
+        $login = $this->loginRequest();
+        $userId = $login['user']['id'];
+        $oldToken = $login['refresh_token'];
+        $oldHash = hash('sha256', $oldToken);
+
+        $this->client->request('POST', self::URI_REFRESH);
+        self::assertResponseStatusCodeSame(200);
+
+        $dead = $this->refreshPool()->getItem('refresh.dead.user.'.$userId);
+        $grace = $this->refreshPool()->getItem('refresh.grace.user.'.$userId);
+
+        self::assertTrue($dead->isHit(), 'погашенный токен не попал в кладбище');
+        self::assertTrue($grace->isHit(), 'погашенный токен не попал в grace');
+        self::assertArrayHasKey($oldHash, $dead->get());
+        self::assertArrayHasKey($oldHash, $grace->get());
+        self::assertSame($dead->get()[$oldHash], $grace->get()[$oldHash], 'время погашения в dead и grace должно совпадать');
+
+        self::assertEqualsWithDelta(
+            self::GRACE_TTL,
+            $this->graceKeyTtl($userId, $oldToken),
+            15,
+            'TTL grace-ключа не 60 секунд'
+        );
     }
 
     public function testRefreshIssueThirtyDayTtlOnRotation(): void
@@ -91,67 +127,127 @@ final class SessionControllerTest extends ApiTestCase
         $this->register();
         $login = $this->loginRequest();
 
-        $this->client->jsonRequest('POST', self::URI_REFRESH, [
-            'refresh_token' => $login['refresh_token'],
-        ]);
+        $this->client->request('POST', self::URI_REFRESH);
         self::assertResponseStatusCodeSame(200);
 
-        $ttl = $this->sessionTtl($login['user']['id'], $this->json()['refresh_token']);
+        $cookie = $this->responseRefreshCookie();
+        self::assertNotNull($cookie);
+
+        $ttl = $this->sessionTtl($login['user']['id'], (string) $cookie->getValue());
         self::assertEqualsWithDelta(self::REFRESH_TTL, $ttl, 60, 'TTL после ротации не 30 дней');
     }
 
-    public function testRefreshRejectsRotatedOldToken(): void
+    public function testRefreshAmnestiesRotatedOldTokenWithinGrace(): void
     {
         $this->register();
         $login = $this->loginRequest();
+        $userId = $login['user']['id'];
+        $oldToken = $login['refresh_token'];
 
-        $this->client->jsonRequest('POST', self::URI_REFRESH, [
-            'refresh_token' => $login['refresh_token'],
-        ]);
+        $this->client->request('POST', self::URI_REFRESH);
         self::assertResponseStatusCodeSame(200);
+        $first = $this->responseRefreshCookie();
+        self::assertNotNull($first);
+        $tokenAfterFirstRefresh = (string) $first->getValue();
 
-        $this->client->jsonRequest('POST', self::URI_REFRESH, [
-            'refresh_token' => $login['refresh_token'],
-        ]);
+        // потерянный ответ: клиент остался со старым токеном и повторяет запрос в пределах grace
+        $this->setRefreshCookie($oldToken);
+        $this->client->request('POST', self::URI_REFRESH);
+        self::assertResponseStatusCodeSame(200, 'погашенный токен в grace-окне должен амнистироваться');
 
-        $this->assertProblem(401);
+        $second = $this->responseRefreshCookie();
+        self::assertNotNull($second);
+        $tokenAfterSecondRefresh = (string) $second->getValue();
+
+        self::assertNotSame($oldToken, $tokenAfterSecondRefresh);
+        self::assertNotSame($tokenAfterFirstRefresh, $tokenAfterSecondRefresh);
+
+        $item = $this->refreshPool()->getItem('refresh.user.'.$userId);
+        $live = $item->get();
+        self::assertArrayHasKey(hash('sha256', $tokenAfterSecondRefresh), $live, 'амнистия должна выдать новый живой токен');
+        self::assertArrayNotHasKey(hash('sha256', $oldToken), $live, 'старый токен должен уйти из живого списка');
+
+        // повторная ротация снова записывает старый токен в grace — окно перезаведено
+        $grace = $this->refreshPool()->getItem('refresh.grace.user.'.$userId);
+        self::assertArrayHasKey(hash('sha256', $oldToken), $grace->get());
     }
 
-    /**
-     * Самое важное: повторная выдача старого токена обязана убить и тот, что
-     * выдан взамен. Иначе украдший копию успеет «обновиться» после жертвы.
-     */
-    public function testRefreshReplayOfOldTokenKillsNewestSession(): void
+    public function testRefreshReplayOfOldTokenAfterGraceExpiredKillsNewestSession(): void
     {
         $this->register();
         $login = $this->loginRequest();
+        $userId = $login['user']['id'];
+        $t0 = $login['refresh_token'];
 
         // первый цикл: t0 -> t1
-        $this->client->jsonRequest('POST', self::URI_REFRESH, [
-            'refresh_token' => $login['refresh_token'],
-        ]);
+        $this->client->request('POST', self::URI_REFRESH);
         self::assertResponseStatusCodeSame(200);
-        $t1 = $this->json()['refresh_token'];
+        $cookie = $this->responseRefreshCookie();
+        self::assertNotNull($cookie);
+        $t1 = (string) $cookie->getValue();
 
         // второй цикл: t1 -> t2, копия t0 у вора устарела
-        $this->client->jsonRequest('POST', self::URI_REFRESH, ['refresh_token' => $t1]);
+        $this->client->request('POST', self::URI_REFRESH);
         self::assertResponseStatusCodeSame(200);
-        $t2 = $this->json()['refresh_token'];
+        $cookie = $this->responseRefreshCookie();
+        self::assertNotNull($cookie);
+        $t2 = (string) $cookie->getValue();
+
+        // grace-окно истекло: ключ ещё есть, но timestamp старше graceTtl
+        $graceItem = $this->refreshPool()->getItem('refresh.grace.user.'.$userId);
+        self::assertTrue($graceItem->isHit());
+        $stale = array_map(
+            static fn (): int => time() - self::GRACE_TTL - 1,
+            $graceItem->get(),
+        );
+        $graceItem->set($stale);
+        $graceItem->expiresAfter(self::GRACE_TTL);
+        $this->refreshPool()->save($graceItem);
 
         // вор предъявляет старую копию
-        $this->client->jsonRequest('POST', self::URI_REFRESH, [
-            'refresh_token' => $login['refresh_token'],
-        ]);
+        $this->setRefreshCookie($t0);
+        $this->client->request('POST', self::URI_REFRESH);
         $this->assertProblem(401);
 
         // самый свежий токен жертвы теперь тоже мёртв
-        $this->client->jsonRequest('POST', self::URI_REFRESH, ['refresh_token' => $t2]);
+        $this->setRefreshCookie($t2);
+        $this->client->request('POST', self::URI_REFRESH);
         $this->assertProblem(401);
 
-        self::assertFalse(
-            $this->refreshPool()->getItem('refresh.user.' . $login['user']['id'])->isHit(),
-            'после replay ключ сессии должен быть удалён целиком'
-        );
+        $pool = $this->refreshPool();
+        foreach (['refresh.user.', 'refresh.dead.user.', 'refresh.grace.user.'] as $prefix) {
+            self::assertFalse(
+                $pool->getItem($prefix.$userId)->isHit(),
+                'после replay ключ '.$prefix.$userId.' должен быть удалён целиком'
+            );
+        }
+    }
+
+    public function testRefreshReplayAfterGraceKeyDeletedKillsNewestSession(): void
+    {
+        $this->register();
+        $login = $this->loginRequest();
+        $userId = $login['user']['id'];
+        $oldToken = $login['refresh_token'];
+
+        $this->client->request('POST', self::URI_REFRESH);
+        self::assertResponseStatusCodeSame(200);
+        $cookie = $this->responseRefreshCookie();
+        self::assertNotNull($cookie);
+        $newToken = (string) $cookie->getValue();
+
+        $this->refreshPool()->deleteItem('refresh.grace.user.'.$userId);
+
+        $this->setRefreshCookie($oldToken);
+        $this->client->request('POST', self::URI_REFRESH);
+        $this->assertProblem(401);
+
+        $this->setRefreshCookie($newToken);
+        $this->client->request('POST', self::URI_REFRESH);
+        $this->assertProblem(401);
+
+        self::assertFalse($this->refreshPool()->getItem('refresh.user.'.$userId)->isHit());
+        self::assertFalse($this->refreshPool()->getItem('refresh.dead.user.'.$userId)->isHit());
     }
 
     #[DataProvider('provideMalformedRefreshTokens')]
@@ -160,7 +256,8 @@ final class SessionControllerTest extends ApiTestCase
         $this->register();
         $this->loginRequest();
 
-        $this->client->jsonRequest('POST', self::URI_REFRESH, ['refresh_token' => $token]);
+        $this->setRefreshCookie($token);
+        $this->client->request('POST', self::URI_REFRESH);
 
         $this->assertProblem(401);
     }
@@ -182,9 +279,8 @@ final class SessionControllerTest extends ApiTestCase
         $this->register();
         $this->loginRequest();
 
-        $this->client->jsonRequest('POST', self::URI_REFRESH, [
-            'refresh_token' => '999999.' . str_repeat('a', 43),
-        ]);
+        $this->setRefreshCookie('999999.'.str_repeat('a', 43));
+        $this->client->request('POST', self::URI_REFRESH);
 
         $this->assertProblem(401);
     }
@@ -193,69 +289,59 @@ final class SessionControllerTest extends ApiTestCase
     {
         $user = $this->register()['user'];
         $login = $this->loginRequest();
+        $userId = $login['user']['id'];
 
         $em = $this->entityManager();
-        $user = $em->getRepository(User::class)->find($user['id']);
-        $em->remove($user);
+        $userEntity = $em->getRepository(User::class)->find($user['id']);
+        $em->remove($userEntity);
         $em->flush();
 
-        $this->client->jsonRequest('POST', self::URI_REFRESH, [
-            'refresh_token' => $login['refresh_token'],
-        ]);
+        $this->client->request('POST', self::URI_REFRESH);
 
         $this->assertProblem(401);
+
+        $pool = $this->refreshPool();
         self::assertFalse(
-            $this->refreshPool()->getItem('refresh.user.' . $login['user']['id'])->isHit(),
+            $pool->getItem('refresh.user.'.$userId)->isHit(),
             'сессия удалённого пользователя должна быть вычищена из Redis'
         );
+        self::assertFalse($pool->getItem('refresh.dead.user.'.$userId)->isHit());
+        self::assertFalse($pool->getItem('refresh.grace.user.'.$userId)->isHit());
     }
 
-    public function testRefreshRequiresTokenInBodyNotInBearerHeader(): void
+    public function testRefreshIgnoresBearerAndBodyTokenWithoutCookie(): void
     {
         $this->register();
         $login = $this->loginRequest();
 
-        // BearerTokenResolver на /refresh не назначен: токен в заголовке игнорируется
+        $this->clearRefreshCookie();
+
+        // токен в теле и Authorization игнорируется: refresh читает только cookie
         $this->client->jsonRequest(
             'POST',
             self::URI_REFRESH,
-            [],
+            ['refresh_token' => $login['refresh_token']],
             server: $this->bearer($login['refresh_token']),
         );
 
-        $this->assertProblem(422);
+        $this->assertProblem(401);
+        self::assertTrue(
+            $this->refreshPool()->getItem('refresh.user.'.$login['user']['id'])->isHit(),
+            'запрос без cookie не должен трогать живые сессии'
+        );
     }
 
-    public function testRefreshRejectsMissingToken(): void
+    public function testRefreshRejectsMissingCookie(): void
     {
         $this->register();
-        $this->loginRequest();
+        $login = $this->loginRequest();
 
-        $this->client->jsonRequest('POST', self::URI_REFRESH, []);
+        $this->clearRefreshCookie();
 
-        $this->assertProblem(422);
-    }
+        $this->client->request('POST', self::URI_REFRESH);
 
-    public function testRefreshRejectsNonStringToken(): void
-    {
-        $this->register();
-        $this->loginRequest();
-
-        $this->client->jsonRequest('POST', self::URI_REFRESH, ['refresh_token' => 123]);
-
-        $this->assertProblem(422);
-    }
-
-    public function testRefreshRejectsOverlongToken(): void
-    {
-        $this->register();
-        $this->loginRequest();
-
-        $this->client->jsonRequest('POST', self::URI_REFRESH, [
-            'refresh_token' => str_repeat('a', 129),
-        ]);
-
-        $this->assertProblem(422);
+        $this->assertProblem(401);
+        self::assertTrue($this->refreshPool()->getItem('refresh.user.'.$login['user']['id'])->isHit());
     }
 
     public function testMeRejectsRefreshTokenUsedAsBearer(): void
@@ -276,10 +362,10 @@ final class SessionControllerTest extends ApiTestCase
     {
         $this->register();
         $login = $this->loginRequest();
+        $userId = $login['user']['id'];
+        $token = $login['refresh_token'];
 
-        $this->client->jsonRequest('POST', self::URI_LOGOUT, [
-            'refresh_token' => $login['refresh_token'],
-        ]);
+        $this->client->request('POST', self::URI_LOGOUT);
 
         self::assertResponseStatusCodeSame(204);
         self::assertEmpty($this->client->getResponse()->getContent(), '204 не должен иметь тела');
@@ -288,25 +374,33 @@ final class SessionControllerTest extends ApiTestCase
         self::assertStringContainsString('no-store', $headers->get('Cache-Control'));
         self::assertSame('no-cache', $headers->get('Pragma'));
 
-        self::assertFalse(
-            $this->refreshPool()->getItem('refresh.user.' . $login['user']['id'])->isHit(),
-            'logout не удалил ключ сессии'
+        $cookie = $this->responseRefreshCookie();
+        self::assertNotNull($cookie, 'logout должен прислать очищающую cookie');
+        $this->assertClearedRefreshCookie($cookie);
+        self::assertNull(
+            $this->client->getCookieJar()->get(self::REFRESH_COOKIE, self::REFRESH_COOKIE_PATH, 'localhost'),
+            'очищающая cookie должна удалиться из cookie-jar'
         );
 
-        $this->client->jsonRequest('POST', self::URI_REFRESH, [
-            'refresh_token' => $login['refresh_token'],
-        ]);
+        $pool = $this->refreshPool();
+        self::assertFalse(
+            $pool->getItem('refresh.user.'.$userId)->isHit(),
+            'logout не удалил ключ сессии'
+        );
+        self::assertFalse($pool->getItem('refresh.dead.user.'.$userId)->isHit());
+        self::assertFalse($pool->getItem('refresh.grace.user.'.$userId)->isHit());
+
+        $this->setRefreshCookie($token);
+        $this->client->request('POST', self::URI_REFRESH);
         $this->assertProblem(401);
     }
 
     public function testLogoutNeedsNoBearerHeader(): void
     {
         $this->register();
-        $login = $this->loginRequest();
+        $this->loginRequest();
 
-        $this->client->jsonRequest('POST', self::URI_LOGOUT, [
-            'refresh_token' => $login['refresh_token'],
-        ]);
+        $this->client->request('POST', self::URI_LOGOUT);
 
         self::assertFalse(
             $this->client->getRequest()->headers->has('Authorization'),
@@ -320,20 +414,49 @@ final class SessionControllerTest extends ApiTestCase
         $this->register();
         $first = $this->loginRequest();
         $second = $this->loginRequest();
+        $userId = $first['user']['id'];
 
         // два логина — один ключ, два хеша
-        $item = $this->refreshPool()->getItem('refresh.user.' . $first['user']['id']);
+        $item = $this->refreshPool()->getItem('refresh.user.'.$userId);
         self::assertCount(2, $item->get(), 'два логина должны жить в одном ключе');
 
-        $this->client->jsonRequest('POST', self::URI_LOGOUT, [
-            'refresh_token' => $first['refresh_token'],
-        ]);
+        $this->setRefreshCookie($first['refresh_token']);
+        $this->client->request('POST', self::URI_LOGOUT);
         self::assertResponseStatusCodeSame(204);
 
         // logout вычищает ключ целиком, а не один хеш
-        $this->client->jsonRequest('POST', self::URI_REFRESH, [
-            'refresh_token' => $second['refresh_token'],
-        ]);
+        self::assertFalse($this->refreshPool()->getItem('refresh.user.'.$userId)->isHit());
+
+        $this->setRefreshCookie($second['refresh_token']);
+        $this->client->request('POST', self::URI_REFRESH);
+        $this->assertProblem(401);
+    }
+
+    public function testLogoutWithRotatedTokenKillsSession(): void
+    {
+        $this->register();
+        $login = $this->loginRequest();
+        $userId = $login['user']['id'];
+        $oldToken = $login['refresh_token'];
+
+        $this->client->request('POST', self::URI_REFRESH);
+        self::assertResponseStatusCodeSame(200);
+        $cookie = $this->responseRefreshCookie();
+        self::assertNotNull($cookie);
+        $newToken = (string) $cookie->getValue();
+
+        // logout пришёл со старой cookie — например, ответ refresh потерялся
+        $this->setRefreshCookie($oldToken);
+        $this->client->request('POST', self::URI_LOGOUT);
+        self::assertResponseStatusCodeSame(204);
+
+        $pool = $this->refreshPool();
+        self::assertFalse($pool->getItem('refresh.user.'.$userId)->isHit());
+        self::assertFalse($pool->getItem('refresh.dead.user.'.$userId)->isHit());
+        self::assertFalse($pool->getItem('refresh.grace.user.'.$userId)->isHit());
+
+        $this->setRefreshCookie($newToken);
+        $this->client->request('POST', self::URI_REFRESH);
         $this->assertProblem(401);
     }
 
@@ -343,10 +466,15 @@ final class SessionControllerTest extends ApiTestCase
         $this->register();
         $this->loginRequest();
 
-        $this->client->jsonRequest('POST', self::URI_LOGOUT, ['refresh_token' => $token]);
+        $this->setRefreshCookie($token);
+        $this->client->request('POST', self::URI_LOGOUT);
 
         self::assertResponseStatusCodeSame(204);
         self::assertEmpty($this->client->getResponse()->getContent());
+
+        $cookie = $this->responseRefreshCookie();
+        self::assertNotNull($cookie);
+        $this->assertClearedRefreshCookie($cookie);
     }
 
     public static function provideIdempotentLogoutTokens(): iterable
@@ -354,27 +482,30 @@ final class SessionControllerTest extends ApiTestCase
         yield 'мусор без точки' => ['totally-broken'];
         yield 'мусор с точкой' => ['12.34'];
         yield 'jwt' => ['eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig'];
-        yield 'неизвестный, но корректный' => ['999999.' . str_repeat('a', 43)];
+        yield 'неизвестный, но корректный' => ['999999.'.str_repeat('a', 43)];
     }
 
-    public function testLogoutRejectsMissingToken(): void
+    public function testLogoutWithoutCookieIsNoContentAndKeepsSession(): void
     {
         $this->register();
-        $this->loginRequest();
+        $login = $this->loginRequest();
+        $userId = $login['user']['id'];
 
-        $this->client->jsonRequest('POST', self::URI_LOGOUT, []);
+        $this->clearRefreshCookie();
 
-        $this->assertProblem(422);
-    }
+        $this->client->request('POST', self::URI_LOGOUT);
 
-    public function testLogoutRejectsNonStringToken(): void
-    {
-        $this->register();
-        $this->loginRequest();
+        self::assertResponseStatusCodeSame(204);
+        self::assertEmpty($this->client->getResponse()->getContent());
 
-        $this->client->jsonRequest('POST', self::URI_LOGOUT, ['refresh_token' => ['a', 'b']]);
+        $cookie = $this->responseRefreshCookie();
+        self::assertNotNull($cookie, 'logout без cookie всё равно должен прислать очищающую cookie');
+        $this->assertClearedRefreshCookie($cookie);
 
-        $this->assertProblem(422);
+        self::assertTrue(
+            $this->refreshPool()->getItem('refresh.user.'.$userId)->isHit(),
+            'logout без токена не должен трогать живые сессии'
+        );
     }
 
     /**
@@ -388,13 +519,14 @@ final class SessionControllerTest extends ApiTestCase
         $body = $this->loginRequest();
         $userId = $body['user']['id'];
 
-        $forged = $userId . '.' . str_repeat('a', 43);
+        $forged = $userId.'.'.str_repeat('a', 43);
 
-        $this->client->jsonRequest('POST', self::URI_LOGOUT, ['refresh_token' => $forged]);
+        $this->setRefreshCookie($forged);
+        $this->client->request('POST', self::URI_LOGOUT);
 
         self::assertResponseStatusCodeSame(204);
 
-        $item = $this->refreshPool()->getItem('refresh.user.' . $userId);
+        $item = $this->refreshPool()->getItem('refresh.user.'.$userId);
         self::assertTrue($item->isHit(), 'фабрикованный токен унёс чужую сессию');
         self::assertArrayHasKey(hash('sha256', $body['refresh_token']), $item->get());
     }
@@ -405,12 +537,13 @@ final class SessionControllerTest extends ApiTestCase
         $body = $this->loginRequest();
         $userId = $body['user']['id'];
 
-        $forged = $userId . '.' . str_repeat('a', 43);
+        $forged = $userId.'.'.str_repeat('a', 43);
 
-        $this->client->jsonRequest('POST', self::URI_REFRESH, ['refresh_token' => $forged]);
+        $this->setRefreshCookie($forged);
+        $this->client->request('POST', self::URI_REFRESH);
         $this->assertProblem(401);
 
-        $item = $this->refreshPool()->getItem('refresh.user.' . $userId);
+        $item = $this->refreshPool()->getItem('refresh.user.'.$userId);
         self::assertTrue($item->isHit(), 'фабрикованный токен унёс чужую сессию');
         self::assertArrayHasKey(hash('sha256', $body['refresh_token']), $item->get());
     }
